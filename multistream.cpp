@@ -1557,7 +1557,8 @@ void MultistreamDock::StartAllOutputs()
 
 void MultistreamDock::StopAllOutputs()
 {
-	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+	bool anyActive = (!main_stream_stopping && obs_frontend_streaming_active()) ||
+			 (mainStreamButton && mainStreamButton->isChecked() && !main_stream_stopping);
 	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
 		if (obs_output_active(std::get<obs_output_t *>(*it)))
 			anyActive = true;
@@ -1642,7 +1643,8 @@ void MultistreamDock::StopAllOutputs()
 
 void MultistreamDock::ToggleAllOutputs()
 {
-	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+	bool anyActive = (!main_stream_stopping && obs_frontend_streaming_active()) ||
+			 (mainStreamButton && mainStreamButton->isChecked() && !main_stream_stopping);
 	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
 		if (obs_output_active(std::get<obs_output_t *>(*it)))
 			anyActive = true;
@@ -1680,7 +1682,8 @@ void MultistreamDock::UpdateStartStopAllButton()
 {
 	if (!startStopAllButton)
 		return;
-	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+	bool anyActive = (!main_stream_stopping && obs_frontend_streaming_active()) ||
+			 (mainStreamButton && mainStreamButton->isChecked() && !main_stream_stopping);
 
 	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
 		if (obs_output_active(std::get<obs_output_t *>(*it)))
