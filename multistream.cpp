@@ -3,13 +3,17 @@
 #include "obs-module.h"
 #include "version.h"
 #include <obs-frontend-api.h>
+#include <QCheckBox>
 #include <QDesktopServices>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QToolBar>
 #include <QVBoxLayout>
 #include <util/config-file.h>
 #include <util/platform.h>
@@ -227,6 +231,11 @@ MultistreamDock::MultistreamDock(QWidget *parent) : QFrame(parent)
 	mainPlatformIconLabel->setPixmap(platformIcon.pixmap(outputPlatformIconSize, outputPlatformIconSize));
 
 	l2->addWidget(mainPlatformIconLabel);
+
+	mainStreamIncludeCheckBox = new QCheckBox;
+	mainStreamIncludeCheckBox->setToolTip(QString::fromUtf8(obs_module_text("IncludeForStartAll")));
+	l2->addWidget(mainStreamIncludeCheckBox);
+
 	l2->addWidget(bisHeaderLabel, 1);
 
 	mainStreamButton = new QPushButton;
@@ -258,6 +267,11 @@ MultistreamDock::MultistreamDock(QWidget *parent) : QFrame(parent)
 				mainStreamButton->setChecked(true);
 			}
 		} else {
+			if (mainStreamIncludeCheckBox && !mainStreamIncludeCheckBox->isChecked()) {
+				mainStreamButton->setChecked(false);
+				outputButtonStyle(mainStreamButton);
+				return;
+			}
 			bool warnBeforeStreamStart = config_get_bool(config, "BasicWindow", "WarnBeforeStartingStream");
 			if (warnBeforeStreamStart && isVisible()) {
 				auto button = QMessageBox::question(
@@ -275,6 +289,19 @@ MultistreamDock::MultistreamDock(QWidget *parent) : QFrame(parent)
 			mainStreamButton->setChecked(true);
 		}
 		outputButtonStyle(mainStreamButton);
+		UpdateStartStopAllButton();
+	});
+
+	connect(mainStreamIncludeCheckBox, &QCheckBox::toggled, [this](bool checked) {
+		if (current_config) {
+			obs_data_set_bool(current_config, "main_stream_start_all_enabled", checked);
+			SaveSettings();
+		}
+		if (mainStreamButton && !obs_frontend_streaming_active()) {
+			mainStreamButton->setEnabled(checked);
+			outputButtonStyle(mainStreamButton);
+		}
+		UpdateStartStopAllButton();
 	});
 	//streamButton->setSizePolicy(sp2);
 	mainStreamButton->setToolTip(QString::fromUtf8(obs_module_text("Stream")));
@@ -328,6 +355,13 @@ MultistreamDock::MultistreamDock(QWidget *parent) : QFrame(parent)
 	auto buttonRow = new QHBoxLayout;
 	buttonRow->setContentsMargins(8, 6, 8, 4);
 	buttonRow->setSpacing(8);
+
+	startStopAllButton = new QPushButton(QString::fromUtf8(obs_module_text("StartAll")));
+	startStopAllButton->setMinimumHeight(30);
+	startStopAllButton->setIcon(streamInactiveIcon);
+	startStopAllButton->setToolTip(QString::fromUtf8(obs_module_text("StartAll")));
+	connect(startStopAllButton, &QPushButton::clicked, [this] { ToggleAllOutputs(); });
+	buttonRow->addWidget(startStopAllButton);
 
 	// Config Button
 	configButton = new QPushButton;
@@ -541,13 +575,22 @@ void MultistreamDock::frontend_event(enum obs_frontend_event event, void *privat
 		md->SaveSettings();
 		md->exiting = true;
 	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STARTING || event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
+		md->main_stream_stopping = false;
 		md->mainStreamButton->setChecked(true);
 		md->outputButtonStyle(md->mainStreamButton);
 		md->mainStreamButton->setIcon(md->streamActiveIcon);
 		md->storeMainStreamEncoders();
-	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPING || event == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
+		md->UpdateStartStopAllButton();
+	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPING) {
+		md->main_stream_stopping = true;
 		md->mainStreamButton->setChecked(false);
 		md->outputButtonStyle(md->mainStreamButton);
+		md->UpdateStartStopAllButton();
+	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
+		md->main_stream_stopping = false;
+		md->mainStreamButton->setChecked(false);
+		md->outputButtonStyle(md->mainStreamButton);
+		md->UpdateStartStopAllButton();
 	}
 }
 
@@ -609,12 +652,34 @@ void MultistreamDock::LoadSettingsFile()
 void MultistreamDock::LoadSettings()
 {
 
+	if (mainStreamIncludeCheckBox) {
+		bool enabled = current_config && obs_data_has_user_value(current_config, "main_stream_start_all_enabled")
+				       ? obs_data_get_bool(current_config, "main_stream_start_all_enabled")
+				       : true;
+		mainStreamIncludeCheckBox->setChecked(enabled);
+		if (mainStreamButton && !obs_frontend_streaming_active()) {
+			mainStreamButton->setEnabled(enabled);
+			outputButtonStyle(mainStreamButton);
+		}
+	}
+
 	auto outputs2 = obs_data_get_array(current_config, "outputs");
 	int idx = 1;
 	while (auto item = mainCanvasOutputLayout->itemAt(idx)) {
 		auto streamGroup = item->widget();
 		mainCanvasOutputLayout->removeWidget(streamGroup);
 		RemoveWidget(streamGroup);
+	}
+	// Keep active outputs tracked; remove inactive ones whose widgets were destroyed
+	for (auto it = outputs.begin(); it != outputs.end();) {
+		auto out = std::get<obs_output_t *>(*it);
+		if (out && obs_output_active(out)) {
+			std::get<QPushButton *>(*it) = nullptr;
+			std::get<QCheckBox *>(*it) = nullptr;
+			++it;
+		} else {
+			it = outputs.erase(it);
+		}
 	}
 
 	obs_data_array_enum(
@@ -649,22 +714,6 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 		}
 	}
 	auto streamButton = new QPushButton;
-	for (auto it = outputs.begin(); it != outputs.end(); it++) {
-		if (std::get<std::string>(*it) != nameChars) {
-			continue;
-		}
-		if (obs_data_get_bool(output_data, "advanced")) {
-			auto output = std::get<obs_output_t *>(*it);
-			auto video_encoder = obs_output_get_video_encoder(output);
-			if (video_encoder &&
-			    strcmp(obs_encoder_get_id(video_encoder), obs_data_get_string(output_data, "video_encoder")) == 0) {
-				auto ves = obs_data_get_obj(output_data, "video_encoder_settings");
-				obs_encoder_update(video_encoder, ves);
-				obs_data_release(ves);
-			}
-		}
-		std::get<QPushButton *>(*it) = streamButton;
-	}
 	auto streamGroup = new QGroupBox;
 	streamGroup->setStyleSheet(outputGroupStyle);
 	streamGroup->setObjectName(name);
@@ -680,6 +729,42 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 
 	l2->addWidget(platformIconLabel);
 
+	QCheckBox *includeForStartAll = new QCheckBox;
+	includeForStartAll->setToolTip(QString::fromUtf8(obs_module_text("IncludeForStartAll")));
+	bool enabled = obs_data_has_user_value(output_data, "start_all_enabled")
+			       ? obs_data_get_bool(output_data, "start_all_enabled")
+			       : true;
+	includeForStartAll->setChecked(enabled);
+	connect(includeForStartAll, &QCheckBox::toggled, [this, output_data, streamButton, vertical](bool checked) {
+		obs_data_set_bool(output_data, "start_all_enabled", checked);
+		if (streamButton) {
+			streamButton->setEnabled(checked || streamButton->isChecked());
+			outputButtonStyle(streamButton);
+		}
+		if (!vertical)
+			SaveSettings();
+		UpdateStartStopAllButton();
+	});
+	l2->addWidget(includeForStartAll);
+
+	for (auto it = outputs.begin(); it != outputs.end(); it++) {
+		if (std::get<std::string>(*it) != nameChars) {
+			continue;
+		}
+		if (obs_data_get_bool(output_data, "advanced")) {
+			auto output = std::get<obs_output_t *>(*it);
+			auto video_encoder = obs_output_get_video_encoder(output);
+			if (video_encoder &&
+			    strcmp(obs_encoder_get_id(video_encoder), obs_data_get_string(output_data, "video_encoder")) == 0) {
+				auto ves = obs_data_get_obj(output_data, "video_encoder_settings");
+				obs_encoder_update(video_encoder, ves);
+				obs_data_release(ves);
+			}
+		}
+		std::get<QPushButton *>(*it) = streamButton;
+		std::get<QCheckBox *>(*it) = includeForStartAll;
+	}
+
 	l2->addWidget(new QLabel(name), 1);
 
 	streamButton->setMinimumHeight(30);
@@ -687,17 +772,24 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 	streamButton->setIcon(streamInactiveIcon);
 	streamButton->setCheckable(true);
 	streamButton->setChecked(false);
+	if (includeForStartAll)
+		streamButton->setEnabled(includeForStartAll->isChecked());
 	outputButtonStyle(streamButton);
 
 	if (vertical) {
 		std::string output_name = obs_data_get_string(output_data, "name");
-		connect(streamButton, &QPushButton::clicked, [this, streamButton, output_name] {
+		connect(streamButton, &QPushButton::clicked, [this, streamButton, output_name, includeForStartAll] {
 			auto ph = obs_get_proc_handler();
 			struct calldata cd;
 			calldata_init(&cd);
 			calldata_set_string(&cd, "name", output_name.c_str());
 			auto config = get_user_config();
 			if (streamButton->isChecked()) {
+				if (includeForStartAll && !includeForStartAll->isChecked()) {
+					streamButton->setChecked(false);
+					outputButtonStyle(streamButton);
+					return;
+				}
 				bool start = true;
 				bool warnBeforeStreamStart = config_get_bool(config, "BasicWindow", "WarnBeforeStartingStream");
 				if (warnBeforeStreamStart && isVisible()) {
@@ -735,12 +827,20 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 			outputButtonStyle(streamButton);
 		});
 	} else {
-		connect(streamButton, &QPushButton::clicked, [this, streamButton, output_data] {
+		connect(streamButton, &QPushButton::clicked, [this, streamButton, output_data, includeForStartAll] {
 			if (streamButton->isChecked()) {
+				if (includeForStartAll && !includeForStartAll->isChecked()) {
+					streamButton->setChecked(false);
+					outputButtonStyle(streamButton);
+					return;
+				}
 				blog(LOG_INFO, "[Aitum Multistream] start stream clicked '%s'",
 				     obs_data_get_string(output_data, "name"));
 				if (!StartOutput(output_data, streamButton)) {
 					streamButton->setChecked(false);
+				} else {
+					QTimer::singleShot(500, this, [this]() { UpdateStartStopAllButton(); });
+					QTimer::singleShot(1500, this, [this]() { UpdateStartStopAllButton(); });
 				}
 			} else {
 				bool stop = true;
@@ -769,11 +869,15 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 							[](void *param) { obs_output_stop((obs_output_t *)param); },
 							std::get<obs_output *>(*it), false);
 					}
+					QTimer::singleShot(500, this, [this]() { UpdateStartStopAllButton(); });
+					QTimer::singleShot(1500, this, [this]() { UpdateStartStopAllButton(); });
 				} else {
 					streamButton->setChecked(true);
 				}
 			}
 			outputButtonStyle(streamButton);
+			UpdateStartStopAllButton();
+			QTimer::singleShot(200, this, [this]() { UpdateStartStopAllButton(); });
 		});
 	}
 	//streamButton->setSizePolicy(sp2);
@@ -788,6 +892,7 @@ void MultistreamDock::LoadOutput(obs_data_t *output_data, bool vertical)
 	} else {
 		mainCanvasOutputLayout->addWidget(streamGroup);
 	}
+	UpdateStartStopAllButton();
 }
 
 static void ensure_directory(char *path)
@@ -870,19 +975,22 @@ void MultistreamDock::SaveSettings()
 	bfree(path);
 }
 
-bool MultistreamDock::StartOutput(obs_data_t *settings, QPushButton *streamButton)
+bool MultistreamDock::StartOutput(obs_data_t *settings, QPushButton *streamButton, bool prompt)
 {
 	if (!settings) {
 		return false;
 	}
 
-	bool warnBeforeStreamStart = config_get_bool(get_user_config(), "BasicWindow", "WarnBeforeStartingStream");
-	if (warnBeforeStreamStart && isVisible()) {
-		auto button = QMessageBox::question(this, QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Title")),
-						    QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Text")),
-						    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-		if (button == QMessageBox::No) {
-			return false;
+	if (prompt) {
+		bool warnBeforeStreamStart = config_get_bool(get_user_config(), "BasicWindow", "WarnBeforeStartingStream");
+		if (warnBeforeStreamStart && isVisible()) {
+			auto button = QMessageBox::question(
+				this, QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Title")),
+				QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Text")),
+				QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+			if (button == QMessageBox::No) {
+				return false;
+			}
 		}
 	}
 
@@ -1086,7 +1194,15 @@ bool MultistreamDock::StartOutput(obs_data_t *settings, QPushButton *streamButto
 
 	obs_output_start(output);
 
-	outputs.push_back({obs_data_get_string(settings, "name"), output, streamButton});
+	QCheckBox *includeForStartAll = nullptr;
+	for (auto it = outputs.begin(); it != outputs.end(); it++) {
+		if (std::get<std::string>(*it) == name) {
+			includeForStartAll = std::get<QCheckBox *>(*it);
+			break;
+		}
+	}
+
+	outputs.push_back({obs_data_get_string(settings, "name"), output, streamButton, includeForStartAll});
 
 	return true;
 }
@@ -1109,15 +1225,17 @@ void MultistreamDock::stream_output_start(void *data, calldata_t *calldata)
 			continue;
 		}
 		auto button = std::get<QPushButton *>(*it);
-		if (!button->isChecked()) {
-			QMetaObject::invokeMethod(
-				button,
-				[button, md] {
+		QMetaObject::invokeMethod(
+			button ? (QObject *)button : (QObject *)md,
+			[button, md] {
+				if (button && !button->isChecked()) {
 					button->setChecked(true);
 					md->outputButtonStyle(button);
-				},
-				Qt::QueuedConnection);
-		}
+				}
+				md->UpdateStartStopAllButton();
+			},
+			Qt::QueuedConnection);
+		break;
 	}
 }
 
@@ -1139,15 +1257,16 @@ void MultistreamDock::stream_output_stop(void *data, calldata_t *calldata)
 			continue;
 		}
 		auto button = std::get<QPushButton *>(*it);
-		if (button->isChecked()) {
-			QMetaObject::invokeMethod(
-				button,
-				[button, md] {
+		QMetaObject::invokeMethod(
+			button ? (QObject *)button : (QObject *)md,
+			[button, md] {
+				if (button && button->isChecked()) {
 					button->setChecked(false);
 					md->outputButtonStyle(button);
-				},
-				Qt::QueuedConnection);
-		}
+				}
+				md->UpdateStartStopAllButton();
+			},
+			Qt::QueuedConnection);
 		if (!md->exiting) {
 			QMetaObject::invokeMethod(button, [output] { obs_output_release(output); }, Qt::QueuedConnection);
 		}
@@ -1316,6 +1435,312 @@ void MultistreamDock::storeMainStreamEncoders()
 		}
 	}
 	obs_output_release(output);
+}
+
+void MultistreamDock::StartAllOutputs()
+{
+	bool startedMain = false;
+	if (mainStreamIncludeCheckBox && mainStreamIncludeCheckBox->isChecked() && !obs_frontend_streaming_active()) {
+		bool warnBeforeStreamStart = config_get_bool(get_user_config(), "BasicWindow", "WarnBeforeStartingStream");
+		bool start = true;
+		if (warnBeforeStreamStart && isVisible()) {
+			auto button = QMessageBox::question(
+				this, QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Title")),
+				QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStart.Text")),
+				QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+			start = button == QMessageBox::Yes;
+		}
+		if (start) {
+			obs_frontend_streaming_start();
+			startedMain = true;
+		}
+	}
+
+	auto startRest = [this]() {
+		auto outputs2 = obs_data_get_array(current_config, "outputs");
+		auto count = obs_data_array_count(outputs2);
+		for (size_t i = 0; i < count; i++) {
+			auto item = obs_data_array_item(outputs2, i);
+			auto name = obs_data_get_string(item, "name");
+			bool enabled = obs_data_has_user_value(item, "start_all_enabled") ? obs_data_get_bool(item, "start_all_enabled") : true;
+			if (!enabled) {
+				obs_data_release(item);
+				continue;
+			}
+			bool already_active = false;
+			for (auto it = outputs.begin(); it != outputs.end(); it++) {
+				if (std::get<std::string>(*it) == name && obs_output_active(std::get<obs_output_t *>(*it))) {
+					already_active = true;
+					break;
+				}
+			}
+			if (already_active) {
+				obs_data_release(item);
+				continue;
+			}
+			QPushButton *btn = nullptr;
+			QCheckBox *cb = nullptr;
+			for (int j = 1; j < mainCanvasOutputLayout->count(); j++) {
+				auto w = mainCanvasOutputLayout->itemAt(j)->widget();
+				if (w && w->objectName() == QString::fromUtf8(name)) {
+					btn = w->findChild<QPushButton *>("canvasStream");
+					cb = w->findChild<QCheckBox *>();
+					break;
+				}
+			}
+			if (btn && (!cb || cb->isChecked())) {
+				if (StartOutput(item, btn, false)) {
+					btn->setChecked(true);
+					outputButtonStyle(btn);
+				}
+			}
+			obs_data_release(item);
+		}
+		obs_data_array_release(outputs2);
+
+		auto ph = obs_get_proc_handler();
+		struct calldata cd;
+		calldata_init(&cd);
+		if (proc_handler_call(ph, "aitum_vertical_get_stream_settings", &cd)) {
+			auto vouts = (obs_data_array_t *)calldata_ptr(&cd, "outputs");
+			auto vc = obs_data_array_count(vouts);
+			for (size_t i = 0; i < vc; i++) {
+				auto item = obs_data_array_item(vouts, i);
+				auto vname = QString::fromUtf8(obs_data_get_string(item, "name"));
+				bool enabled = obs_data_has_user_value(item, "start_all_enabled") ? obs_data_get_bool(item, "start_all_enabled") : true;
+				if (!enabled) {
+					obs_data_release(item);
+					continue;
+				}
+				struct calldata cd2;
+				calldata_init(&cd2);
+				calldata_set_string(&cd2, "name", obs_data_get_string(item, "name"));
+				obs_output_t *out = nullptr;
+				if (proc_handler_call(ph, "aitum_vertical_get_stream_output", &cd2))
+					out = (obs_output_t *)calldata_ptr(&cd2, "output");
+				if (!obs_output_active(out))
+					proc_handler_call(ph, "aitum_vertical_start_stream_output", &cd2);
+				obs_output_release(out);
+				calldata_free(&cd2);
+				if (verticalCanvasOutputLayout) {
+					for (int j = 0; j < verticalCanvasOutputLayout->count(); j++) {
+						auto w = verticalCanvasOutputLayout->itemAt(j)->widget();
+						if (w && w->objectName() == vname) {
+							auto btn = w->findChild<QPushButton *>("canvasStream");
+							if (btn) {
+								btn->setChecked(true);
+								outputButtonStyle(btn);
+							}
+							break;
+						}
+					}
+				}
+				obs_data_release(item);
+			}
+		}
+		calldata_free(&cd);
+		UpdateStartStopAllButton();
+	};
+
+	UpdateStartStopAllButton();
+	if (startedMain) {
+		QTimer::singleShot(1000, this, [this, startRest]() {
+			startRest();
+			UpdateStartStopAllButton();
+		});
+		QTimer::singleShot(1500, this, [this]() { UpdateStartStopAllButton(); });
+	} else {
+		startRest();
+		UpdateStartStopAllButton();
+	}
+}
+
+void MultistreamDock::StopAllOutputs()
+{
+	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
+		if (obs_output_active(std::get<obs_output_t *>(*it)))
+			anyActive = true;
+	}
+	if (!anyActive) {
+		auto ph = obs_get_proc_handler();
+		struct calldata cd;
+		calldata_init(&cd);
+		if (proc_handler_call(ph, "aitum_vertical_get_stream_settings", &cd)) {
+			auto vouts = (obs_data_array_t *)calldata_ptr(&cd, "outputs");
+			auto vc = obs_data_array_count(vouts);
+			for (size_t i = 0; i < vc && !anyActive; i++) {
+				auto item = obs_data_array_item(vouts, i);
+				struct calldata cd2;
+				calldata_init(&cd2);
+				calldata_set_string(&cd2, "name", obs_data_get_string(item, "name"));
+				obs_output_t *out = nullptr;
+				if (proc_handler_call(ph, "aitum_vertical_get_stream_output", &cd2))
+					out = (obs_output_t *)calldata_ptr(&cd2, "output");
+				anyActive = obs_output_active(out);
+				obs_output_release(out);
+				calldata_free(&cd2);
+				obs_data_release(item);
+			}
+		}
+		calldata_free(&cd);
+	}
+
+	if (!anyActive) {
+		UpdateStartStopAllButton();
+		return;
+	}
+
+	bool warnBeforeStreamStop = config_get_bool(get_user_config(), "BasicWindow", "WarnBeforeStoppingStream");
+	if (warnBeforeStreamStop && isVisible()) {
+		auto button = QMessageBox::question(this, QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStop.Title")),
+						    QString::fromUtf8(obs_frontend_get_locale_string("ConfirmStop.Text")),
+						    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+		if (button == QMessageBox::No)
+			return;
+	}
+
+	if (obs_frontend_streaming_active()) {
+		obs_frontend_streaming_stop();
+	}
+
+	for (auto it = outputs.begin(); it != outputs.end(); it++) {
+		auto out = std::get<obs_output_t *>(*it);
+		if (obs_output_active(out)) {
+			obs_queue_task(
+				OBS_TASK_GRAPHICS, [](void *param) { obs_output_stop((obs_output_t *)param); }, out, false);
+		}
+	}
+
+	auto ph = obs_get_proc_handler();
+	struct calldata cd;
+	calldata_init(&cd);
+	if (proc_handler_call(ph, "aitum_vertical_get_stream_settings", &cd)) {
+		auto vouts = (obs_data_array_t *)calldata_ptr(&cd, "outputs");
+		auto vc = obs_data_array_count(vouts);
+		for (size_t i = 0; i < vc; i++) {
+			auto item = obs_data_array_item(vouts, i);
+			struct calldata cd2;
+			calldata_init(&cd2);
+			calldata_set_string(&cd2, "name", obs_data_get_string(item, "name"));
+			obs_output_t *out = nullptr;
+			if (proc_handler_call(ph, "aitum_vertical_get_stream_output", &cd2))
+				out = (obs_output_t *)calldata_ptr(&cd2, "output");
+			if (obs_output_active(out))
+				proc_handler_call(ph, "aitum_vertical_stop_stream_output", &cd2);
+			obs_output_release(out);
+			calldata_free(&cd2);
+			obs_data_release(item);
+		}
+	}
+	calldata_free(&cd);
+
+	UpdateStartStopAllButton();
+	QTimer::singleShot(500, this, [this]() { UpdateStartStopAllButton(); });
+	QTimer::singleShot(1500, this, [this]() { UpdateStartStopAllButton(); });
+}
+
+void MultistreamDock::ToggleAllOutputs()
+{
+	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
+		if (obs_output_active(std::get<obs_output_t *>(*it)))
+			anyActive = true;
+	}
+	if (!anyActive) {
+		auto ph = obs_get_proc_handler();
+		struct calldata cd;
+		calldata_init(&cd);
+		if (proc_handler_call(ph, "aitum_vertical_get_stream_settings", &cd)) {
+			auto vouts = (obs_data_array_t *)calldata_ptr(&cd, "outputs");
+			auto vc = obs_data_array_count(vouts);
+			for (size_t i = 0; i < vc && !anyActive; i++) {
+				auto item = obs_data_array_item(vouts, i);
+				struct calldata cd2;
+				calldata_init(&cd2);
+				calldata_set_string(&cd2, "name", obs_data_get_string(item, "name"));
+				obs_output_t *out = nullptr;
+				if (proc_handler_call(ph, "aitum_vertical_get_stream_output", &cd2))
+					out = (obs_output_t *)calldata_ptr(&cd2, "output");
+				anyActive = obs_output_active(out);
+				obs_output_release(out);
+				calldata_free(&cd2);
+				obs_data_release(item);
+			}
+		}
+		calldata_free(&cd);
+	}
+	if (anyActive)
+		StopAllOutputs();
+	else
+		StartAllOutputs();
+}
+
+void MultistreamDock::UpdateStartStopAllButton()
+{
+	if (!startStopAllButton)
+		return;
+	bool anyActive = !main_stream_stopping && obs_frontend_streaming_active();
+
+	for (auto it = outputs.begin(); it != outputs.end() && !anyActive; it++) {
+		if (obs_output_active(std::get<obs_output_t *>(*it)))
+			anyActive = true;
+	}
+
+	if (!anyActive && mainCanvasOutputLayout) {
+		for (int i = 1; i < mainCanvasOutputLayout->count() && !anyActive; i++) {
+			auto w = mainCanvasOutputLayout->itemAt(i)->widget();
+			if (!w)
+				continue;
+			auto btn = w->findChild<QPushButton *>("canvasStream");
+			if (btn && btn->isChecked())
+				anyActive = true;
+		}
+	}
+
+	if (!anyActive && verticalCanvasOutputLayout) {
+		for (int i = 0; i < verticalCanvasOutputLayout->count() && !anyActive; i++) {
+			auto w = verticalCanvasOutputLayout->itemAt(i)->widget();
+			if (!w)
+				continue;
+			auto btn = w->findChild<QPushButton *>("canvasStream");
+			if (btn && btn->isChecked())
+				anyActive = true;
+		}
+	}
+
+	if (!anyActive) {
+		auto ph = obs_get_proc_handler();
+		struct calldata cd;
+		calldata_init(&cd);
+		if (proc_handler_call(ph, "aitum_vertical_get_stream_settings", &cd)) {
+			auto vouts = (obs_data_array_t *)calldata_ptr(&cd, "outputs");
+			auto vc = obs_data_array_count(vouts);
+			for (size_t i = 0; i < vc && !anyActive; i++) {
+				auto item = obs_data_array_item(vouts, i);
+				struct calldata cd2;
+				calldata_init(&cd2);
+				calldata_set_string(&cd2, "name", obs_data_get_string(item, "name"));
+				obs_output_t *out = nullptr;
+				if (proc_handler_call(ph, "aitum_vertical_get_stream_output", &cd2))
+					out = (obs_output_t *)calldata_ptr(&cd2, "output");
+				anyActive = obs_output_active(out);
+				obs_output_release(out);
+				calldata_free(&cd2);
+				obs_data_release(item);
+			}
+		}
+		calldata_free(&cd);
+	}
+	if (anyActive) {
+		startStopAllButton->setText(QString::fromUtf8(obs_module_text("StopAll")));
+		startStopAllButton->setToolTip(QString::fromUtf8(obs_module_text("StopAll")));
+		startStopAllButton->setIcon(streamActiveIcon);
+	} else {
+		startStopAllButton->setText(QString::fromUtf8(obs_module_text("StartAll")));
+		startStopAllButton->setToolTip(QString::fromUtf8(obs_module_text("StartAll")));
+		startStopAllButton->setIcon(streamInactiveIcon);
+	}
 }
 
 void MultistreamDock::AskUpdate()

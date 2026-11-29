@@ -4,6 +4,7 @@
 #include "obs-websocket-api.h"
 #include <obs.h>
 #include <obs-frontend-api.h>
+#include <QCheckBox>
 #include <QFrame>
 #include <QPushButton>
 #include <QString>
@@ -26,7 +27,9 @@ private:
 	QVBoxLayout *verticalCanvasLayout = nullptr;
 	QVBoxLayout *verticalCanvasOutputLayout = nullptr;
 	QPushButton *mainStreamButton = nullptr;
+	QCheckBox *mainStreamIncludeCheckBox = nullptr;
 	QPushButton *configButton = nullptr;
+	QPushButton *startStopAllButton = nullptr;
 	QLabel *mainPlatformIconLabel = nullptr;
 	QString mainPlatformUrl;
 
@@ -37,10 +40,11 @@ private:
 	video_t *mainVideo = nullptr;
 	std::vector<video_t *> oldVideo;
 
-	std::vector<std::tuple<std::string, obs_output_t *, QPushButton *>> outputs;
+	std::vector<std::tuple<std::string, obs_output_t *, QPushButton *, QCheckBox *>> outputs;
 	obs_data_array_t *vertical_outputs = nullptr;
 	bool exiting = false;
 	bool finished_loading = false;
+	bool main_stream_stopping = false;
 
 	obs_websocket_vendor vendor = nullptr;
 
@@ -49,7 +53,11 @@ private:
 	void LoadOutput(obs_data_t *data, bool vertical);
 	void SaveSettings();
 
-	bool StartOutput(obs_data_t *settings, QPushButton *streamButton);
+	bool StartOutput(obs_data_t *settings, QPushButton *streamButton, bool prompt = true);
+	void StartAllOutputs();
+	void StopAllOutputs();
+	void ToggleAllOutputs();
+	void UpdateStartStopAllButton();
 
 	void outputButtonStyle(QPushButton *button);
 
